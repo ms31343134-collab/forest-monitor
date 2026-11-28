@@ -2,6 +2,7 @@ import os
 import json
 import time
 import requests
+from bs4 import BeautifulSoup
 from datetime import datetime, timezone, timedelta
 
 # 한국 시간(KST) 설정
@@ -12,16 +13,29 @@ CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID")
 STATE_FILE = "state.json"
 
 # ==========================================
-# 1. 사용자 설정 영역 (원하는 휴양림과 날짜 추가)
+# 1. 사용자 설정 영역 (원하는 날짜와 관심 휴양림 키워드)
 # ==========================================
-WATCH_LIST = [
-    {"name": "국립유명산자연휴양림", "instt_id": "0001", "date": "2026-12-25"},
-    {"name": "국립산음자연휴양림", "instt_id": "0002", "date": "2026-12-25"},
-    {"name": "국립대관령자연휴양림", "instt_id": "0005", "date": "2026-12-26"},
+TARGET_DATES = ["2026-12-12"]  # 감시할 입실 날짜 (1박 기준, 여러 날짜 추가 가능)
+
+# 대구/경북 권역 코드 (숲나들e 지역코드 기준: 27=대구, 47=경북)
+TARGET_REGIONS = ["27", "47"]
+
+# 관심 휴양림 이름 키워드 (비워두면 대구/경북 전체 빈방을 모두 모니터링)
+WATCH_KEYWORDS = [
+    "운문산",
+    "청옥산",
+    "검마산",
+    "칠보산",
+    "비슬산",
+    "팔공산",
+    "토함산",
+    "주왕산",
+    "대야산",
+    "문경새재"
 ]
 
 # ==========================================
-# 2. 상태 저장 및 불러오기 (고정 메시지 ID, 이전 빈방 목록)
+# 2. 상태 저장 및 불러오기
 # ==========================================
 def load_state():
     if os.path.exists(STATE_FILE):
@@ -34,12 +48,16 @@ def save_state(state):
         json.dump(state, f, ensure_ascii=False, indent=2)
 
 # ==========================================
-# 3. 텔레그램 API 유틸리티 함수
+# 3. 텔레그램 API 유틸리티
 # ==========================================
 def tg_request(method, payload):
     url = f"https://api.telegram.org/bot{BOT_TOKEN}/{method}"
-    res = requests.post(url, json=payload, timeout=10)
-    return res.json()
+    try:
+        res = requests.post(url, json=payload, timeout=15)
+        return res.json()
+    except Exception as e:
+        print(f"[텔레그램 오류] {method}: {e}")
+        return {"ok": False}
 
 def send_message(text):
     return tg_request("sendMessage", {
@@ -61,8 +79,11 @@ def update_pinned_board(state, board_text):
         })
         if res.get("ok"):
             return state
+        # 내용이 동일해서 수정 실패(message is not modified)인 경우도 정상 처리
+        if "message is not modified" in str(res.get("description", "")):
+            return state
 
-    # 고정된 메시지가 없거나 삭제된 경우 새로 생성 후 상단 고정(Pin)
+    # 고정 메시지가 없거나 삭제된 경우 새로 생성 후 상단 고정(Pin)
     res = send_message(board_text)
     if res.get("ok"):
         new_msg_id = res["result"]["message_id"]
@@ -75,52 +96,99 @@ def update_pinned_board(state, board_text):
     return state
 
 # ==========================================
-# 4. 숲나들e 빈방 조회 함수 (실제 엔드포인트 연동 영역)
+# 4. 숲나들e 대구/경북 빈방 조회 함수
 # ==========================================
-def fetch_forest_rooms(target_date, instt_id=None):
+def fetch_forest_rooms(target_date, regions=None):
     """
-    숲나들e 통합검색/객실조회 API를 호출해 빈방 리스트를 반환합니다.
-    반환 형식: [{"forest": "휴양림명", "date": "2026-12-25", "room": "숲속의집 101호", "url": "예약링크"}, ...]
+    숲나들e 통합예약 현황 조회를 호출해 예약 가능한 객실 목록을 반환합니다.
     """
+    if regions is None:
+        regions = TARGET_REGIONS
+
+    session = requests.Session()
     headers = {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
-        "Referer": "https://www.foresttrip.go.kr/"
-    }
-    
-    # [연동 포인트] 숲나들e 웹사이트에서 F12 -> Network 탭으로 확인한 실제 조회 URL 및 파라미터 적용
-    # 예시 엔드포인트 (실제 환경에 맞게 파라미터 조정 필요)
-    search_url = "https://www.foresttrip.go.kr/rep/or/sssn/selectRsvtSttusList.do"
-    params = {
-        "srchBgnde": target_date.replace("-", ""),
-        "srchEndde": target_date.replace("-", ""),
-        "insttId": instt_id or ""
+        "User-Agent": "Mozilla/5.0 (Linux; Android 14; SM-S921N) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36",
+        "Referer": "https://www.foresttrip.go.kr/rep/or/sssn/fcfsRsvtMain.do",
+        "Origin": "https://www.foresttrip.go.kr",
+        "X-Requested-With": "XMLHttpRequest"
     }
 
+    # 체크아웃 날짜 계산 (기본 1박 2일)
+    dt_in = datetime.strptime(target_date, "%Y-%m-%d")
+    dt_out = dt_in + timedelta(days=1)
+    srch_bgnde = dt_in.strftime("%Y%m%d")
+    srch_endde = dt_out.strftime("%Y%m%d")
+
     available_rooms = []
+
     try:
-        # 실제 요청 시 봇 탐지 회피를 위해 짧은 딜레이 추가
-        time.sleep(1.5)
-        response = requests.get(search_url, params=params, headers=headers, timeout=15)
-        
-        # 응답이 JSON인 경우 파싱 (HTML 응답일 경우 BeautifulSoup으로 파싱)
-        if "application/json" in response.headers.get("Content-Type", ""):
-            data = response.json()
-            for item in data.get("resultList", []):
-                if item.get("rsvtPsblYn") == "Y":  # 예약 가능 여부 플래그
-                    available_rooms.append({
-                        "forest": item.get("insttNm"),
-                        "date": target_date,
-                        "room": item.get("fcltNm"),
-                        "url": f"https://www.foresttrip.go.kr/rep/or/sssn/fcfsRsvtMain.do?insttId={item.get('insttId')}"
-                    })
+        # 1) 세션 쿠키 확보를 위한 메인 예약 페이지 초기 접속
+        session.get("https://www.foresttrip.go.kr/rep/or/sssn/fcfsRsvtMain.do", headers=headers, timeout=15)
+        time.sleep(1.0)
+
+        # 2) 권역별 잔여 객실 통합 조회 호출
+        for region_cd in regions:
+            search_url = "https://www.foresttrip.go.kr/rep/or/sssn/selectRsvtSttusList.do"
+            payload = {
+                "srchBgnde": srch_bgnde,
+                "srchEndde": srch_endde,
+                "srchRegionCd": region_cd,
+                "srchFcltClCd": "",   # 전체 시설 (숲속의집, 연립동, 야영장 등)
+                "srchRsvtPsblYn": "Y" # 예약 가능만 필터링
+            }
+
+            res = session.post(search_url, data=payload, headers=headers, timeout=15)
+            content_type = res.headers.get("Content-Type", "")
+
+            # JSON 형태 응답 처리
+            if "application/json" in content_type:
+                data = res.json()
+                items = data.get("resultList") or data.get("list") or []
+                for item in items:
+                    rmn_cnt = int(item.get("rmnCnt", 1))
+                    if rmn_cnt > 0 and item.get("rsvtPsblYn", "Y") == "Y":
+                        instt_id = item.get("insttId", "")
+                        forest_nm = item.get("insttNm", "휴양림")
+                        room_nm = item.get("fcltNm") or item.get("rmNm") or f"잔여 {rmn_cnt}실"
+                        available_rooms.append({
+                            "forest": forest_nm,
+                            "date": target_date,
+                            "room": room_nm,
+                            "url": f"https://www.foresttrip.go.kr/rep/or/sssn/fcfsRsvtMain.do?insttId={instt_id}&srchBgnde={srch_bgnde}"
+                        })
+            else:
+                # HTML 조각(Partial View) 응답 처리
+                soup = BeautifulSoup(res.text, "html.parser")
+                for row in soup.select("tr, .rsvt-item, .list-item"):
+                    text_block = row.get_text(" ", strip=True)
+                    if "예약가능" in text_block or "잔여" in text_block:
+                        cols = [c.get_text(strip=True) for c in row.find_all(["td", "span", "strong"]) if c.get_text(strip=True)]
+                        if len(cols) >= 2:
+                            available_rooms.append({
+                                "forest": cols[0],
+                                "date": target_date,
+                                "room": " / ".join(cols[1:3]),
+                                "url": f"https://www.foresttrip.go.kr/rep/or/sssn/fcfsRsvtMain.do?srchBgnde={srch_bgnde}"
+                            })
+            time.sleep(1.0)
+
     except Exception as e:
-        print(f"[조회 오류] {target_date} / {instt_id}: {e}")
+        print(f"[조회 오류] {target_date}: {e}")
 
     return available_rooms
 
 # ==========================================
-# 5. 텔레그램 명령어 처리 (/status, /check YYYY-MM-DD)
+# 5. 관심 휴양림 필터링 & 텔레그램 명령어 처리
 # ==========================================
+def filter_watch_rooms(all_rooms):
+    if not WATCH_KEYWORDS:
+        return all_rooms
+    filtered = []
+    for r in all_rooms:
+        if any(kw in r["forest"] for kw in WATCH_KEYWORDS):
+            filtered.append(r)
+    return filtered
+
 def handle_commands(state):
     res = tg_request("getUpdates", {"offset": state.get("last_update_id", 0) + 1, "timeout": 3})
     if not res.get("ok"):
@@ -140,48 +208,48 @@ def handle_commands(state):
             parts = text.split()
             if len(parts) == 2:
                 target_date = parts[1]
-                send_message(f"🔍 <b>{target_date}</b> 전국 휴양림 빈방을 조회 중입니다...")
+                send_message(f"🔍 <b>{target_date}</b> 대구/경북 휴양림 빈방을 조회 중입니다...")
                 all_rooms = fetch_forest_rooms(target_date)
                 if not all_rooms:
-                    send_message(f"❌ <b>{target_date}</b> 기준 조회된 빈방이 없습니다.")
+                    send_message(f"❌ <b>{target_date}</b> 대구/경북 권역에 조회된 빈방이 없습니다.")
                 else:
-                    lines = [f"✅ <b>{target_date} 빈방 목록 ({len(all_rooms)}건)</b>\n"]
-                    for r in all_rooms[:20]:  # 메시지 길이 제한 방지
-                        lines.append(f"• {r['forest']} | {r['room']} (<a href='{r['url']}'>예약</a>)")
+                    lines = [f"✅ <b>{target_date} 대구/경북 빈방 ({len(all_rooms)}건)</b>\n"]
+                    for r in all_rooms[:25]:
+                        lines.append(f"• <b>{r['forest']}</b> | {r['room']} (<a href='{r['url']}'>예약</a>)")
                     send_message("\n".join(lines))
             else:
-                send_message("사용법: <code>/check 2026-12-25</code>")
+                send_message("사용법: <code>/check 2026-12-12</code>")
     return state
 
-# ==========================================
-# 6. 관심 목록 조회 및 현황판 텍스트 생성
-# ==========================================
 def run_watchlist_check():
     found = []
-    for target in WATCH_LIST:
-        rooms = fetch_forest_rooms(target["date"], target["instt_id"])
-        for r in rooms:
-            r["forest"] = r["forest"] or target["name"]
-            found.append(r)
+    for d in TARGET_DATES:
+        all_rooms = fetch_forest_rooms(d)
+        found.extend(filter_watch_rooms(all_rooms))
     return found
 
 def format_board_message(rooms, is_manual=False):
     now_str = datetime.now(KST).strftime("%Y-%m-%d %H:%M")
-    title = "🌲 <b>[실시간 관심 휴양림 빈방 현황판]</b>" if not is_manual else "📋 <b>[수동 즉시 조회 결과]</b>"
-    
-    lines = [title, f"🕒 최근 확인: {now_str}\n"]
+    dates_str = ", ".join(TARGET_DATES)
+    title = "🌲 <b>[대구/경북 휴양림 빈방 현황판]</b>" if not is_manual else "📋 <b>[수동 즉시 조회 결과]</b>"
+
+    lines = [
+        title,
+        f"📅 감시 날짜: <b>{dates_str}</b>",
+        f"🕒 최근 확인: {now_str}\n"
+    ]
     if not rooms:
-        lines.append("현재 조건에 맞는 빈방이 없습니다. (계속 감시 중...)")
+        lines.append("현재 조건에 맞는 빈방이 없습니다. (10분마다 자동 감시 중...)")
     else:
         for r in rooms:
             lines.append(f"✅ <b>{r['forest']}</b> ({r['date']})\n   └ {r['room']} 👉 <a href='{r['url']}'>예약 바로가기</a>")
-    
-    lines.append("\n💡 명령어: <code>/status</code> | <code>/check YYYY-MM-DD</code>")
+
+    lines.append("\n💡 명령어: <code>/status</code> | <code>/check 2026-12-12</code>")
     return "\n".join(lines)
 
 def main():
     state = load_state()
-    
+
     # 1. 사용자가 보낸 명령어 먼저 처리
     state = handle_commands(state)
 
@@ -193,7 +261,7 @@ def main():
     # 3. 기존에 없던 '새로운 빈방'이 생겼을 때만 소리 알림 1회 발송
     new_rooms = [r for r in current_rooms if f"{r['forest']}_{r['date']}_{r['room']}" not in last_keys]
     if new_rooms:
-        alert_lines = ["🔔 <b>새로운 빈방이 감지되었습니다!</b>\n"]
+        alert_lines = ["🔔 <b>대구/경북 휴양림 새 빈방 감지!</b>\n"]
         for r in new_rooms:
             alert_lines.append(f"• <b>{r['forest']}</b> ({r['date']}) - {r['room']}\n  👉 <a href='{r['url']}'>지금 바로 예약하기</a>")
         send_message("\n".join(alert_lines))
